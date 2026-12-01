@@ -109,20 +109,75 @@ export async function POST(request: NextRequest) {
     const width = metadata.width;
     const height = metadata.height;
 
-    // Pass 1: read all employees and locate each row on the original image.
-    const first = await callOpenAI(key, [
-      { role: "system", content: firstPassPrompt },
-      { role: "user", content: [
-        { type: "text", text: "Odczytaj grafik. Podaj dokładne pionowe granice każdego wiersza pracownika w skali 0–1000." },
-        { type: "image_url", image_url: { url: dataUrl(normalized), detail: "high" } }
-      ]}
-    ], firstPassSchema, "schedule_rows_with_coordinates") as {
-      employees: Array<{
-        name: string; description: string; start: string | null; end: string | null;
-        excluded: boolean; confidence: number; issue: string; rowTop: number; rowBottom: number;
-      }>
-    };
+    // Pass 1: scan the ENTIRE page in overlapping horizontal bands.
+    const bandHeight = Math.min(height, Math.max(260, Math.round(height * 0.24)));
+    const overlap = Math.min(64, Math.round(bandHeight * 0.22));
+    const step = Math.max(1, bandHeight - overlap);
+    const bands: Array<{ top: number; height: number; buffer: Buffer }> = [];
+    for (let top = 0; top < height; top += step) {
+      const currentHeight = Math.min(bandHeight, height - top);
+      if (currentHeight < 90) break;
+      const buffer = await sharp(normalized)
+        .extract({ left: 0, top, width, height: currentHeight })
+        .resize({ width: Math.min(2600, Math.max(width * 2, 1800)), withoutEnlargement: false, kernel: "lanczos3" })
+        .sharpen()
+        .jpeg({ quality: 96, mozjpeg: true })
+        .toBuffer();
+      bands.push({ top, height: currentHeight, buffer });
+      if (top + currentHeight >= height) break;
+    }
 
+    const detected: Array<{
+      name: string; description: string; start: string | null; end: string | null;
+      excluded: boolean; confidence: number; issue: string; rowTop: number; rowBottom: number;
+      globalTop: number; globalBottom: number;
+    }> = [];
+
+    for (let bandIndex = 0; bandIndex < bands.length; bandIndex++) {
+      const band = bands[bandIndex];
+      const result = await callOpenAI(key, [
+        { role: "system", content: firstPassPrompt },
+        { role: "user", content: [
+          { type: "text", text: `Fragment ${bandIndex + 1} z ${bands.length}. Odczytaj KAŻDY widoczny wiersz pracownika. rowTop i rowBottom podaj względem TEGO FRAGMENTU w skali 0–1000. Nie pomijaj wierszy przy krawędziach fragmentu.` },
+          { type: "image_url", image_url: { url: dataUrl(band.buffer), detail: "high" } }
+        ]}
+      ], firstPassSchema, "schedule_rows_segment") as {
+        employees: Array<{
+          name: string; description: string; start: string | null; end: string | null;
+          excluded: boolean; confidence: number; issue: string; rowTop: number; rowBottom: number;
+        }>
+      };
+
+      for (const employee of result.employees) {
+        let localTop = Number(employee.rowTop);
+        let localBottom = Number(employee.rowBottom);
+        if (localTop <= 1 && localBottom <= 1) { localTop *= 1000; localBottom *= 1000; }
+        const valid = Number.isFinite(localTop) && Number.isFinite(localBottom) &&
+          localTop >= 0 && localBottom <= 1000 && localBottom > localTop &&
+          localBottom - localTop <= 250;
+        const globalTop = band.top + (valid ? Math.floor(localTop / 1000 * band.height) : 0);
+        const globalBottom = band.top + (valid ? Math.ceil(localBottom / 1000 * band.height) : band.height);
+        detected.push({ ...employee, globalTop, globalBottom });
+      }
+    }
+
+    // Merge duplicate rows from overlapping bands; keep the clearest occurrence.
+    const normalizeName = (value: string) => value.toLocaleLowerCase("pl")
+      .normalize("NFD").replace(/[\\u0300-\\u036f]/g, "")
+      .replace(/[^a-z0-9 ]/g, " ").replace(/\\s+/g, " ").trim();
+    const merged = new Map<string, typeof detected[number]>();
+    for (const employee of detected) {
+      const keyName = normalizeName(employee.name);
+      const key = keyName || `${employee.start ?? ""}-${employee.end ?? ""}-${employee.globalTop}`;
+      const existing = merged.get(key);
+      if (!existing || employee.confidence > existing.confidence) merged.set(key, employee);
+    }
+    const allEmployees = [...merged.values()].sort((a, b) => a.globalTop - b.globalTop);
+    const first = { employees: allEmployees.map((employee) => ({
+      ...employee,
+      rowTop: employee.globalTop / height * 1000,
+      rowBottom: employee.globalBottom / height * 1000
+    })) };
     // Pass 2: physically crop every shift beginning at/after 21:00, upscale it,
     // and independently inspect the printed start/end digits for strike-throughs.
     const nightIndexes = first.employees
@@ -218,7 +273,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       employees,
       analysis: {
-        method: "row-crop-3x-two-pass",
+        method: "full-page-overlapping-bands-upscaled-2x-row-crop-3x-two-pass",
         sourceWidth: width,
         sourceHeight: height,
         inspectedNightRows: cropResults.length
