@@ -4,7 +4,7 @@ import sharp from "sharp";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const schema = {
+const firstPassSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -20,19 +20,49 @@ const schema = {
           end: { type: ["string", "null"] },
           excluded: { type: "boolean" },
           confidence: { type: "number" },
-          issue: { type: "string" }
+          issue: { type: "string" },
+          rowTop: { type: "number" },
+          rowBottom: { type: "number" }
         },
-        required: ["name", "description", "start", "end", "excluded", "confidence", "issue"]
+        required: ["name", "description", "start", "end", "excluded", "confidence", "issue", "rowTop", "rowBottom"]
       }
     }
   },
   required: ["employees"]
 };
 
-const systemPrompt = "Jesteś precyzyjnym czytnikiem papierowych grafików pracowniczych. Odczytuj wyłącznie dane widoczne na zdjęciu. Każdy pracownik to osobny wiersz tabeli. Powiąż nazwisko, opis oraz godziny według kolumn i położenia na stronie, nie według samej kolejności tekstu. Godziny zwracaj jako HH:MM. ZASADY DECYZJI: (1) UW oznacza urlop wypoczynkowy. Jeśli UW jest wpisane w kolumnie Opis LUB odręcznie w dowolnym innym miejscu wiersza pracownika, ustaw excluded=true; nie licz tej osoby. (2) Szczególna reguła dla nocnych zmian sprzątających: godzinę rozpoczęcia 21:00 lub późniejszą traktuj WYŁĄCZNIE jako warunek wstępny sprawdzenia skreśleń, NIGDY jako samodzielny powód wykluczenia. Ustaw excluded=true TYLKO wtedy, gdy w tym samym wierszu zarówno pierwotna godzina początku, JAK I pierwotna godzina końca mają wyraźną, odręcznie narysowaną linię przekreślającą cyfry (np. ukośną kreskę ołówkiem). Nie próbuj na siłę rozpoznawać materiału piszącego — liczy się widoczny znak przekreślenia przechodzący przez obie wartości godzinowe. Nie uznawaj za przekreślenie linii tabeli, cienia, zabrudzenia ani pojedynczej kreski obok cyfr. Jeśli obie wartości są przekreślone i nie ma czytelnych godzin zastępczych ani informacji o nowej zmianie, wyklucz pracownika. Nie wymagaj opisu ani oznaczenia stanowiska — reguła ma działać uniwersalnie na podstawie godzin i widocznych skreśleń. Jeśli pracownik ma np. 21:00–06:00 i żadna z tych godzin nie jest przekreślona, MUSI pozostać wliczony do flooru (excluded=false). Samo rozpoczęcie o 21:00 lub później albo zakończenie rano nigdy nie jest powodem wykluczenia. Nie stosuj tej reguły do zmian rozpoczynających się przed 21:00. Samo przekreślenie tylko jednej godziny nie wyklucza pracownika. Jeśli nie da się pewnie ocenić, czy obie wartości są przekreślone, nie wykluczaj automatycznie; oznacz wiersz do weryfikacji. (3) WP oznacza własną prośbę. Gdy WP jest widoczne przy wierszu, godziny dopisane odręcznie długopisem mają pierwszeństwo przed godzinami pierwotnymi, nawet jeśli pierwotne nie są przekreślone. (4) AZG oznacza akceptację zmiany godzin. Gdy AZG jest widoczne przy wierszu, godziny dopisane długopisem mają pierwszeństwo przed pierwotnymi, nawet jeśli pierwotne nie są przekreślone. (5) Odręcznie dopisana litera N w dowolnym miejscu wiersza oznacza excluded=true. Nie traktuj litery N występującej w nazwisku, druku, nagłówku ani innym zwykłym tekście jako oznaczenia. (6) UW i N wykluczają pracownika niezależnie od wpisanych godzin. Oznaczenia WP/AZG nie wykluczają pracownika — służą do wyboru właściwych godzin. Przy poprawkach wybieraj godziny zapisane długopisem; nie uznawaj zwykłego skreślenia ołówkiem za nową godzinę. Jeśli nie da się pewnie odróżnić poprawki długopisem od pierwotnego wpisu, zwróć null dla niepewnej godziny i opisz problem w issue zamiast zgadywać. Godziny nieczytelne lub skreślone bez jednoznacznej poprawki zwracaj jako null. Dodatkowe segmenty godzin wpisz w issue i nie zgaduj. Nadal wykluczaj osoby, których opis zawiera kody kons, kz1, kz2, kz3, Pw lub pwsp (bez rozróżniania wielkości liter). W polach start/end zwracaj godziny efektywne po zastosowaniu powyższych reguł. W polu description zachowaj rozpoznane oznaczenia UW/WP/AZG/N i istotne adnotacje. W polu issue krótko podaj, dlaczego wiersz wymaga sprawdzenia lub został wykluczony. confidence to ocena 0-100. Nie twórz wierszy z nagłówków ani sum.";
+const strikeSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    checks: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          rowIndex: { type: "integer" },
+          startCrossedOut: { type: "boolean" },
+          endCrossedOut: { type: "boolean" },
+          confidence: { type: "number" },
+          evidence: { type: "string" }
+        },
+        required: ["rowIndex", "startCrossedOut", "endCrossedOut", "confidence", "evidence"]
+      }
+    }
+  },
+  required: ["checks"]
+};
 
-async function analyzeSegment(key: string, image: Buffer, segmentNumber: number, totalSegments: number) {
-  const dataUrl = `data:image/jpeg;base64,${image.toString("base64")}`;
+const firstPassPrompt = "Jesteś precyzyjnym czytnikiem papierowych grafików pracowniczych. Odczytuj wyłącznie dane widoczne na zdjęciu. Każdy pracownik to osobny wiersz tabeli. Powiąż nazwisko, opis oraz godziny według kolumn i położenia na stronie. Godziny zwracaj jako HH:MM. Dla każdego pracownika podaj rowTop i rowBottom jako współrzędne pionowe w skali 0–1000, mierzone względem CAŁEJ wysokości przesłanego zdjęcia: rowTop to górna granica jego wiersza, rowBottom to dolna granica. Współrzędne mają obejmować cały wiersz, z niewielkim marginesem, ale nie sąsiednie wiersze. ZASADY: UW w kolumnie Opis lub odręcznie w dowolnym miejscu wiersza oznacza urlop i excluded=true. Odręcznie dopisana litera N w wierszu oznacza excluded=true; nie myl jej z literą w nazwisku lub druku. WP i AZG oznaczają, że godziny dopisane długopisem mają pierwszeństwo przed pierwotnymi, także gdy pierwotne nie są skreślone. Przy poprawkach wybieraj godziny zapisane długopisem; jeśli nie da się pewnie odczytać, zwróć null i opisz issue. Wykluczaj także kody kons, kz1, kz2, kz3, Pw lub pwsp w opisie. BARDZO WAŻNE: na tym pierwszym etapie NIE WYKLUCZAJ pracownika z powodu skreślenia godzin, nawet jeśli obie godziny wyglądają na przekreślone. Nie oceniaj tutaj skreśleń — zrobi to osobny drugi etap na powiększonym wycinku wiersza. Nie twórz wierszy z nagłówków ani sum. confidence to ocena 0-100.";
+
+const strikePrompt = "Otrzymujesz osobne, mocno powiększone wycinki wierszy z papierowego grafiku. Każdy wycinek ma etykietę ROW_INDEX. Oceniaj WYŁĄCZNIE dwie pierwotnie wydrukowane wartości godzinowe w kolumnach Od i Do. Dla każdego wycinka odpowiedz osobno: czy cyfry godziny rozpoczęcia są wyraźnie przecięte odręczną kreską oraz czy cyfry godziny zakończenia są wyraźnie przecięte odręczną kreską. Przekreślenie musi fizycznie przechodzić przez cyfry wartości, a nie tylko obok nich. Nie uznawaj linii siatki tabeli, podkreślenia, cienia, zabrudzenia ani fragmentu sąsiedniego wiersza za skreślenie. Nie wymagaj rozpoznania, czy kreska jest ołówkiem czy długopisem. Jeśli nie jesteś pewien, ustaw odpowiednią wartość na false i obniż confidence; nie zgaduj. Zwróć dokładnie jeden wynik dla każdego ROW_INDEX. To jest kontrola wizualna, nie odczyt godzin ani nazwisk.";
+
+function dataUrl(buffer: Buffer) {
+  return `data:image/jpeg;base64,${buffer.toString("base64")}`;
+}
+
+async function callOpenAI(key: string, messages: unknown[], schema: object, schemaName: string) {
   const response = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
@@ -41,32 +71,24 @@ async function analyzeSegment(key: string, image: Buffer, segmentNumber: number,
       temperature: 0,
       response_format: {
         type: "json_schema",
-        json_schema: { name: "schedule_segment_reading", strict: true, schema }
+        json_schema: { name: schemaName, strict: true, schema }
       },
-      messages: [
-        { role: "system", content: systemPrompt },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: `To jest powiększony fragment ${segmentNumber} z ${totalSegments} jednego grafiku. Odczytaj każdy wiersz pracownika widoczny na tym fragmencie. Nie dopisuj pracowników spoza fragmentu. Jeśli górny lub dolny wiersz jest ucięty, zwróć go tylko wtedy, gdy da się pewnie odczytać jego nazwisko i przypisane godziny; w przeciwnym razie pomiń go, aby nie tworzyć błędnego rekordu. Zwróć szczególną uwagę na cienkie, ukośne skreślenia przechodzące przez cyfry w kolumnach Od i Do. Nie uznawaj granic tabeli za skreślenia.` },
-            { type: "image_url", image_url: { url: dataUrl, detail: "high" } }
-          ]
-        }
-      ]
+      messages
     })
   });
   const payload = await response.json();
-  if (!response.ok) throw new Error(payload?.error?.message || `Błąd OpenAI podczas analizy fragmentu ${segmentNumber}.`);
+  if (!response.ok) throw new Error(payload?.error?.message || "Błąd analizy OpenAI.");
   const raw = payload?.choices?.[0]?.message?.content;
-  if (!raw) throw new Error(`Brak danych z analizy fragmentu ${segmentNumber}.`);
-  return JSON.parse(raw) as { employees: Array<{
-    name: string; description: string; start: string | null; end: string | null;
-    excluded: boolean; confidence: number; issue: string;
-  }> };
+  if (!raw) throw new Error("OpenAI nie zwróciło danych do analizy.");
+  return JSON.parse(raw);
 }
 
-function normalizeName(value: string) {
-  return value.toLocaleLowerCase("pl").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]/g, "");
+function startHour(value: string | null) {
+  if (!value) return null;
+  const match = value.match(/^(\d{1,2}):([0-5]\d)$/);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  return hour >= 0 && hour < 24 ? hour : null;
 }
 
 export async function POST(request: NextRequest) {
@@ -81,51 +103,102 @@ export async function POST(request: NextRequest) {
     if (file.size > 15 * 1024 * 1024) return NextResponse.json({ error: "Zdjęcie przekracza limit 15 MB." }, { status: 413 });
 
     const input = Buffer.from(await file.arrayBuffer());
-    const base = sharp(input).rotate();
-    const metadata = await base.metadata();
+    const normalized = await sharp(input).rotate().jpeg({ quality: 95 }).toBuffer();
+    const metadata = await sharp(normalized).metadata();
     if (!metadata.width || !metadata.height) return NextResponse.json({ error: "Nie udało się odczytać wymiarów zdjęcia." }, { status: 400 });
-
     const width = metadata.width;
     const height = metadata.height;
-    const segmentCount = height >= 1500 ? 4 : height >= 900 ? 3 : 2;
-    const segmentHeight = Math.min(height, Math.ceil(height / segmentCount * 1.16));
-    const positions = Array.from({ length: segmentCount }, (_, index) =>
-      Math.round(index * (height - segmentHeight) / Math.max(1, segmentCount - 1))
-    );
 
-    const crops = await Promise.all(positions.map(async (top) =>
-      sharp(input).rotate().extract({ left: 0, top, width, height: segmentHeight })
-        .jpeg({ quality: 92, mozjpeg: true }).toBuffer()
-    ));
+    // Pass 1: read all employees and locate each row on the original image.
+    const first = await callOpenAI(key, [
+      { role: "system", content: firstPassPrompt },
+      { role: "user", content: [
+        { type: "text", text: "Odczytaj grafik. Podaj dokładne pionowe granice każdego wiersza pracownika w skali 0–1000." },
+        { type: "image_url", image_url: { url: dataUrl(normalized), detail: "high" } }
+      ]}
+    ], firstPassSchema, "schedule_rows_with_coordinates") as {
+      employees: Array<{
+        name: string; description: string; start: string | null; end: string | null;
+        excluded: boolean; confidence: number; issue: string; rowTop: number; rowBottom: number;
+      }>
+    };
 
-    const results = await Promise.all(crops.map((crop, index) =>
-      analyzeSegment(key, crop, index + 1, crops.length)
-    ));
+    // Pass 2: physically crop every shift beginning at/after 21:00, upscale it,
+    // and independently inspect the printed start/end digits for strike-throughs.
+    const nightIndexes = first.employees
+      .map((employee, index) => ({ employee, index }))
+      .filter(({ employee }) => (startHour(employee.start) ?? -1) >= 21);
 
-    const combined = results.flatMap((result) => result.employees);
-    const deduplicated = new Map<string, typeof combined[number]>();
-    for (const employee of combined) {
-      const keyName = normalizeName(employee.name);
-      if (!keyName) continue;
-      const previous = deduplicated.get(keyName);
-      if (!previous) {
-        deduplicated.set(keyName, employee);
-        continue;
-      }
-      const preferred = employee.confidence > previous.confidence ? employee : previous;
-      const other = preferred === employee ? previous : employee;
-      deduplicated.set(keyName, {
-        ...preferred,
-        start: preferred.start ?? other.start,
-        end: preferred.end ?? other.end,
-        description: preferred.description || other.description,
-        issue: preferred.issue || other.issue
-      });
+    const cropResults: Array<{ rowIndex: number; buffer: Buffer }> = [];
+    for (const { employee, index } of nightIndexes) {
+      const topValue = Math.max(0, Math.min(1000, employee.rowTop));
+      const bottomValue = Math.max(0, Math.min(1000, employee.rowBottom));
+      if (!Number.isFinite(topValue) || !Number.isFinite(bottomValue) || bottomValue <= topValue) continue;
+      const rawTop = Math.floor((topValue / 1000) * height);
+      const rawBottom = Math.ceil((bottomValue / 1000) * height);
+      const rowHeight = Math.max(1, rawBottom - rawTop);
+      const padding = Math.max(5, Math.round(rowHeight * 0.18));
+      const top = Math.max(0, rawTop - padding);
+      const bottom = Math.min(height, rawBottom + padding);
+      const cropHeight = Math.max(1, bottom - top);
+      const cropWidth = Math.max(1, Math.floor(width * 0.68));
+      const buffer = await sharp(normalized)
+        .extract({ left: 0, top, width: cropWidth, height: cropHeight })
+        .resize({ width: Math.min(4096, cropWidth * 3), withoutEnlargement: false, kernel: "lanczos3" })
+        .sharpen()
+        .jpeg({ quality: 96, mozjpeg: true })
+        .toBuffer();
+      cropResults.push({ rowIndex: index, buffer });
     }
 
+    const strikeChecks = new Map<number, { startCrossedOut: boolean; endCrossedOut: boolean; confidence: number; evidence: string }>();
+    if (cropResults.length) {
+      const content: Array<Record<string, unknown>> = [
+        { type: "text", text: `Sprawdź skreślenia w ${cropResults.length} wycinkach. Zwróć rowIndex zgodny z etykietą przy każdym obrazie.` }
+      ];
+      for (const crop of cropResults) {
+        content.push({ type: "text", text: `ROW_INDEX=${crop.rowIndex}` });
+        content.push({ type: "image_url", image_url: { url: dataUrl(crop.buffer), detail: "high" } });
+      }
+      const second = await callOpenAI(key, [
+        { role: "system", content: strikePrompt },
+        { role: "user", content }
+      ], strikeSchema, "night_shift_strike_checks") as {
+        checks: Array<{
+          rowIndex: number; startCrossedOut: boolean; endCrossedOut: boolean; confidence: number; evidence: string;
+        }>
+      };
+      for (const check of second.checks) {
+        strikeChecks.set(check.rowIndex, check);
+      }
+    }
+
+    const employees = first.employees.map((employee, index) => {
+      const hour = startHour(employee.start);
+      if (hour === null || hour < 21) return employee;
+      const check = strikeChecks.get(index);
+      if (!check) {
+        return { ...employee, excluded: false, issue: [employee.issue, "Nie udało się przygotować powiększonego wycinka — sprawdź ręcznie skreślenia."].filter(Boolean).join(" ") };
+      }
+      const bothCrossed = check.startCrossedOut && check.endCrossedOut && check.confidence >= 75;
+      const uncertain = check.confidence < 75 || check.startCrossedOut !== check.endCrossedOut;
+      if (bothCrossed) {
+        return { ...employee, excluded: true, issue: [employee.issue, "Obie pierwotne godziny są przekreślone — wykluczono po analizie powiększonego wycinka."].filter(Boolean).join(" ") };
+      }
+      if (uncertain) {
+        return { ...employee, excluded: false, issue: [employee.issue, `Niepewna ocena skreśleń godzin (start: ${check.startCrossedOut ? "skreślona" : "bez pewnego skreślenia"}, koniec: ${check.endCrossedOut ? "skreślona" : "bez pewnego skreślenia"}). Wymaga sprawdzenia.`].filter(Boolean).join(" ") };
+      }
+      return { ...employee, excluded: false };
+    });
+
     return NextResponse.json({
-      employees: Array.from(deduplicated.values()),
-      analysis: { segments: crops.length, sourceWidth: width, sourceHeight: height }
+      employees,
+      analysis: {
+        method: "row-crop-3x-two-pass",
+        sourceWidth: width,
+        sourceHeight: height,
+        inspectedNightRows: cropResults.length
+      }
     });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Nieoczekiwany błąd analizy." }, { status: 500 });
