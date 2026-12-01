@@ -131,20 +131,44 @@ export async function POST(request: NextRequest) {
 
     const cropResults: Array<{ rowIndex: number; buffer: Buffer }> = [];
     for (const { employee, index } of nightIndexes) {
-      const topValue = Math.max(0, Math.min(1000, employee.rowTop));
-      const bottomValue = Math.max(0, Math.min(1000, employee.rowBottom));
-      if (!Number.isFinite(topValue) || !Number.isFinite(bottomValue) || bottomValue <= topValue) continue;
-      const rawTop = Math.floor((topValue / 1000) * height);
-      const rawBottom = Math.ceil((bottomValue / 1000) * height);
+      // Models may return coordinates either as 0-1000 values or 0-1 fractions.
+      let topValue = Number(employee.rowTop);
+      let bottomValue = Number(employee.rowBottom);
+      if (topValue <= 1 && bottomValue <= 1) {
+        topValue *= 1000;
+        bottomValue *= 1000;
+      }
+      let rawTop: number;
+      let rawBottom: number;
+      const validCoordinates =
+        Number.isFinite(topValue) &&
+        Number.isFinite(bottomValue) &&
+        topValue >= 0 && bottomValue <= 1000 &&
+        bottomValue > topValue &&
+        bottomValue - topValue <= 100;
+      if (validCoordinates) {
+        rawTop = Math.floor((topValue / 1000) * height);
+        rawBottom = Math.ceil((bottomValue / 1000) * height);
+      } else {
+        // Fallback: estimate row position from its order among all detected employees.
+        // This is safer than silently skipping the close-up inspection.
+        const rowPosition = first.employees.length > 1
+          ? index / (first.employees.length - 1)
+          : 0.5;
+        const estimatedCenter = Math.round(height * (0.08 + rowPosition * 0.84));
+        const estimatedRowHeight = Math.max(24, Math.round(height / Math.max(1, first.employees.length) * 1.35));
+        rawTop = Math.max(0, estimatedCenter - Math.round(estimatedRowHeight / 2));
+        rawBottom = Math.min(height, rawTop + estimatedRowHeight);
+      }
       const rowHeight = Math.max(1, rawBottom - rawTop);
-      const padding = Math.max(5, Math.round(rowHeight * 0.18));
+      const padding = Math.max(8, Math.round(rowHeight * 0.25));
       const top = Math.max(0, rawTop - padding);
       const bottom = Math.min(height, rawBottom + padding);
       const cropHeight = Math.max(1, bottom - top);
-      const cropWidth = Math.max(1, Math.floor(width * 0.68));
+      // Keep the full row width so both time columns are guaranteed to be present.
       const buffer = await sharp(normalized)
-        .extract({ left: 0, top, width: cropWidth, height: cropHeight })
-        .resize({ width: Math.min(4096, cropWidth * 3), withoutEnlargement: false, kernel: "lanczos3" })
+        .extract({ left: 0, top, width, height: cropHeight })
+        .resize({ width: Math.min(4096, width * 3), withoutEnlargement: false, kernel: "lanczos3" })
         .sharpen()
         .jpeg({ quality: 96, mozjpeg: true })
         .toBuffer();
