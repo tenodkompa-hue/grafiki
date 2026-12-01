@@ -178,7 +178,7 @@ export default function Home() {
             <div className="hour-people">{item.employees.length ? item.employees.map((name, index) => <div key={index}>{name}</div>) : <span>Brak pracowników</span>}</div>
           </details>)}</div>
           <div className="section-heading employee-heading"><div><span className="mini-label">DANE ODCZYTANE Z TABELI</span><h2>Weryfikacja zmian <span className="count">{rows.length} wierszy</span></h2></div></div>
-          <p className="ocr-intro">Możesz poprawić nazwisko i godziny. Wiersze z niepewnym odczytem są oznaczone na pomarańczowo lub czerwono. Wykluczone kody w opisie: kons, kz1, kz2, kz3, Pw, pwsp.</p>
+          <p className="ocr-intro">Możesz poprawić nazwisko i godziny. UW i odręczne N wykluczają pracownika; WP i AZG oznaczają pierwszeństwo godzin dopisanych długopisem. Dwie skreślone godziny bez czytelnej zmiany również wykluczają pracownika. Wiersze niepewne są oznaczone na pomarańczowo lub czerwono. Dodatkowo wykluczamy kody w opisie: kons, kz1, kz2, kz3, Pw, pwsp.</p>
           <div className="table-wrap"><table className="staff-table"><thead><tr><th>Pracownik</th><th>Od</th><th>Do</th><th>Opis / status</th><th>Wyklucz</th></tr></thead>
             <tbody>{rows.map((row) => <tr key={row.id} className={`row-${row.status}`}>
               <td><input aria-label="Nazwisko pracownika" value={row.name} onChange={(e) => updateRow(row.id, { name: e.target.value })} /></td>
