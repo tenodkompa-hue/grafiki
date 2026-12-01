@@ -164,7 +164,7 @@ export default function Home() {
           <button className="button button-primary analyze-button" onClick={runOcr} disabled={isProcessing || !images.length}>
             {isProcessing ? "Odczytuję i analizuję grafik…" : "Odczytaj i policz obsadę"} <span>↗</span>
           </button>
-          {completedCount > 0 && <p className="privacy-note">Odczytano {completedCount} z {images.length} zdjęć. Przetwarzanie odbywa się w przeglądarce.</p>}
+          {completedCount > 0 && <p className="privacy-note">Odczytano {completedCount} z {images.length} zdjęć. Zdjęcia są dzielone na powiększone fragmenty i analizowane na serwerze.</p>}
         </section>}
 
         {hasRun && <section className="results-section">
